@@ -2,12 +2,11 @@ import { useState } from 'react'
 import { User, Mail, Lock, Bell, Palette, Trash2, Save, CheckCircle } from 'lucide-react'
 import { useAuth } from '../context/AuthContext'
 import { useApp } from '../context/AppContext'
-import { clearProgress } from '../services/storage'
 import { DIFFICULTIES } from '../utils/constants'
 
 export default function Settings() {
   const { user, clerkUser } = useAuth()
-  const { updateProgress, progress, addNotification } = useApp()
+  const { resetProgress, progress, addNotification } = useApp()
   const [saved, setSaved] = useState(false)
   const [form, setForm] = useState({
     firstName: user?.firstName || user?.username?.split(' ')[0] || '',
@@ -50,7 +49,7 @@ export default function Settings() {
 
   const clearData = () => {
     if (window.confirm('This will clear all your progress data. Are you sure?')) {
-      clearProgress()
+      resetProgress()
       addNotification('🗑️ Progress data cleared', 'warn')
     }
   }

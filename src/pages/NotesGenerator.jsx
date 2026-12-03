@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { FileText, Loader2, Copy, Download, Bookmark, CheckCircle, Brain, Wand2, FileUp, X } from 'lucide-react'
 import { api } from '../services/api'
 import { useApp } from '../context/AppContext'
@@ -267,7 +268,7 @@ export default function NotesGenerator() {
                 </button>
               </div>
               <div className="md" style={{ maxHeight: 520, overflowY: 'auto' }}>
-                <ReactMarkdown>{notes}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{notes}</ReactMarkdown>
               </div>
             </div>
           )}

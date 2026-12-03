@@ -62,7 +62,7 @@ export default function QuizGenerator() {
       setShowResult(false)
       setTimeLeft(30)
     } else {
-      const score = answers.filter(a => a.isCorrect).length + (selected === quiz[current].answer ? 1 : 0)
+      const score = answers.filter(a => a.isCorrect).length
       addQuizScore(config.topic, score, quiz.length)
       addNotification(`🎯 Quiz complete! Score: ${score}/${quiz.length}`)
       setPhase('results')

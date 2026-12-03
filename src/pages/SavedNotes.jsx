@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { Bookmark, Trash2, Eye, Download, Search, FileText, Filter } from 'lucide-react'
 import { useApp } from '../context/AppContext'
 
@@ -254,8 +255,8 @@ export default function SavedNotes() {
                   onClick={() => setViewing(null)}
                 >×</button>
               </div>
-              <div className="prose prose-invert" style={{ fontSize: '0.88rem', color: 'var(--t2)', lineHeight: 1.6 }}>
-                <ReactMarkdown>{viewing.content || '*No content available*'}</ReactMarkdown>
+              <div className="md" style={{ fontSize: '0.9rem', color: 'var(--t2)', lineHeight: 1.7 }}>
+                <ReactMarkdown remarkPlugins={[remarkGfm]}>{viewing.content || '*No content available*'}</ReactMarkdown>
               </div>
             </div>
           )}

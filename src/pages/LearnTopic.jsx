@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { BookOpen, Brain, Code2, BarChart2, HelpCircle, Loader2, Send, RotateCcw, Bookmark, CheckCircle, Sparkles, Map } from 'lucide-react'
 import { api } from '../services/api'
 import { useApp } from '../context/AppContext'
@@ -43,7 +44,7 @@ function LearnQuiz({ value }) {
   }, [value])
 
   if (!questions.length) {
-    return <ReactMarkdown>{value || '*No quiz generated for this section.*'}</ReactMarkdown>
+    return <ReactMarkdown remarkPlugins={[remarkGfm]}>{value || '*No quiz generated for this section.*'}</ReactMarkdown>
   }
 
   return (
@@ -112,7 +113,7 @@ function LearnVisual({ results, topic }) {
         <UniversalGraphViz data={results.visualization_graph} topic={topic} />
       )}
       <div className="card" style={{ padding: 24, background: 'rgba(7,11,20,0.3)', border: '1px solid var(--border)' }}>
-        <ReactMarkdown>{results.visualization || '*No visualization details generated for this section.*'}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={[remarkGfm]}>{results.visualization || '*No visualization details generated for this section.*'}</ReactMarkdown>
       </div>
     </div>
   )
@@ -120,7 +121,7 @@ function LearnVisual({ results, topic }) {
 
 export default function LearnTopic() {
   const [params] = useSearchParams()
-  const { addTopic, addNotification, addTopicLearned, saveNote } = useApp()
+  const { addTopic, addNotification, saveNote } = useApp()
   const [topic, setTopic]       = useState(params.get('q') || '')
   const [difficulty, setDiff]   = useState('beginner')
   const [loading, setLoading]   = useState(false)
@@ -268,8 +269,12 @@ export default function LearnTopic() {
       {/* Error */}
       {error && (
         <div className="card" style={{ border: '1px solid rgba(239,68,68,0.2)', borderRadius: 14, padding: '18px 24px', background: 'rgba(239,68,68,0.05)', color: '#fca5a5' }}>
-          <strong style={{ fontSize: '0.95rem' }}>Connection Timeout</strong>
-          <p style={{ fontSize: '0.85rem', marginTop: 6, opacity: 0.9, lineHeight: 1.5 }}>The AI sandbox environment appears to be offline. Make sure the teaching backend server is running and reachable.</p>
+          <strong style={{ fontSize: '0.95rem' }}>Request Error</strong>
+          <p style={{ fontSize: '0.85rem', marginTop: 6, opacity: 0.9, lineHeight: 1.5 }}>
+            {error && !error.toLowerCase().includes('internal server error') && !error.toLowerCase().includes('failed to fetch')
+              ? error
+              : 'The AI sandbox backend could not be reached. Make sure the FastAPI server is running on port 8000 and reachable.'}
+          </p>
         </div>
       )}
 
@@ -320,7 +325,7 @@ export default function LearnTopic() {
                 style={{ gap: 8, fontSize: '0.88rem', height: 44, padding: '0 20px', borderRadius: 12, background: 'rgba(255,255,255,0.02)', border: '1px solid var(--border)' }} 
                 onClick={() => { 
                   setSaved(true); 
-                  addTopicLearned(topic);
+                  addTopic(topic);
                   if (results?.content) {
                     saveNote({ topic, type: 'detailed', content: results.content });
                   }
@@ -362,7 +367,7 @@ export default function LearnTopic() {
                 ? <LearnQuiz value={results.quiz} />
                 : activeTab === 'visualization'
                   ? <LearnVisual results={results} topic={topic} />
-                  : <ReactMarkdown>{results[activeTab] || '*No content generated for this section.*'}</ReactMarkdown>}
+                  : <ReactMarkdown remarkPlugins={[remarkGfm]}>{results[activeTab] || '*No content generated for this section.*'}</ReactMarkdown>}
             </div>
             {activeTab === 'quiz' && (
               <div style={{ marginTop: 36, display: 'flex', justifyContent: 'center' }}>

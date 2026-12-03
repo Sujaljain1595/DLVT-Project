@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect } from 'react'
 import { MessageSquare, Send, Loader2, RotateCcw, User, Bot, Sparkles } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { api, apiBaseUrl } from '../services/api'
 import { useApp } from '../context/AppContext'
 
@@ -20,7 +21,7 @@ const WELCOME = {
 }
 
 export default function AIChatMentor() {
-  const { addChatMessage, progress } = useApp()
+  const { addChatMessage, updateProgress, progress } = useApp()
   const [messages, setMessages] = useState(() => {
     const hist = progress.chatHistory
     return hist.length > 0 ? hist : [WELCOME]
@@ -67,6 +68,7 @@ export default function AIChatMentor() {
 
   const clearChat = () => {
     setMessages([WELCOME])
+    updateProgress({ chatHistory: [] })
   }
 
   return (
@@ -101,7 +103,7 @@ export default function AIChatMentor() {
                 <div className={msg.role === 'user' ? 'chat-bubble-user' : 'chat-bubble-ai'} style={{ boxShadow: 'var(--shadow-sm)' }}>
                   {msg.role === 'ai' ? (
                     <div className="md" style={{ fontSize: '0.92rem', color: 'var(--t1)' }}>
-                      <ReactMarkdown>{msg.content}</ReactMarkdown>
+                      <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
                     </div>
                   ) : (
                     <p style={{ fontSize: '0.92rem', color: 'var(--t1)', margin: 0, lineHeight: 1.5 }}>{msg.content}</p>

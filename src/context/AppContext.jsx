@@ -1,5 +1,5 @@
 import { createContext, useContext, useState, useEffect } from 'react'
-import { loadProgress, saveProgress } from '../services/storage'
+import { loadProgress, saveProgress, clearProgress } from '../services/storage'
 
 const AppContext = createContext(null)
 
@@ -89,13 +89,18 @@ export function AppProvider({ children }) {
     setTimeout(() => setNotifications(prev => prev.filter(n => n.id !== id)), 4000)
   }
 
+  const resetProgress = () => {
+    clearProgress()
+    setProgress(DEFAULT_PROGRESS)
+  }
+
   const quizAccuracy = progress.quizScores.length
     ? Math.round(progress.quizScores.reduce((a, s) => a + (s.score / s.total) * 100, 0) / progress.quizScores.length)
     : 0
 
   return (
     <AppContext.Provider value={{
-      progress, updateProgress, addTopic, addQuizScore, saveNote,
+      progress, updateProgress, resetProgress, addTopic, addQuizScore, saveNote,
       addFlashcards, addChatMessage, quizAccuracy,
       notifications, addNotification,
       sidebarOpen, setSidebarOpen

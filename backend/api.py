@@ -53,6 +53,7 @@ _gemini_client = None
 _groq_client = None
 _xai_client = None
 _xai_disabled = False  # Set True after a 403 no-credits error to stop retrying
+_groq_disabled_models = set()  # Skip deprecated/unavailable Groq models for this session
 
 def valid_api_key(value: Optional[str]) -> bool:
     if not value:
@@ -128,6 +129,8 @@ def get_xai_client():
         _xai_client = OpenAI(
             base_url=os.getenv("XAI_BASE_URL", "https://api.x.ai/v1"),
             api_key=api_key,
+            timeout=25.0,
+            max_retries=1,
         )
     return _xai_client
 
@@ -145,8 +148,66 @@ def get_groq_client():
     groq_key = os.getenv("GROQ_API_KEY")
     if valid_api_key(groq_key) and Groq:
         if _groq_client is None or _groq_client.api_key != groq_key:
-            _groq_client = Groq(api_key=groq_key)
+            _groq_client = Groq(api_key=groq_key, timeout=30.0, max_retries=1)
     return _groq_client
+
+
+def _strip_js_line_comments(text: str) -> str:
+    """Remove // line comments outside of JSON string literals."""
+    out = []
+    in_string = False
+    escape = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            i += 1
+        else:
+            if ch == '"':
+                in_string = True
+                out.append(ch)
+                i += 1
+            elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+                while i < n and text[i] != "\n":
+                    i += 1
+            else:
+                out.append(ch)
+                i += 1
+    return "".join(out)
+
+
+def _extract_json(raw: str, expect_type=dict):
+    """Extract and parse the first JSON object or array from an LLM response."""
+    import json
+    import re as _re
+
+    if not raw or not raw.strip():
+        raise ValueError("Empty response")
+
+    text = raw.strip()
+    fence_match = _re.search(r"```(?:json)?\s*([\s\S]*?)```", text, _re.IGNORECASE)
+    if fence_match:
+        text = fence_match.group(1).strip()
+
+    text = _strip_js_line_comments(text).strip()
+    start_char = "{" if expect_type is dict else "["
+    idx = text.find(start_char)
+    if idx == -1:
+        raise ValueError(f"No JSON {start_char}... found in response")
+
+    decoder = json.JSONDecoder()
+    obj, _ = decoder.raw_decode(text[idx:])
+    if not isinstance(obj, expect_type):
+        raise ValueError(f"Expected {expect_type.__name__}, got {type(obj).__name__}")
+    return obj
 
 def fast_generate(prompt: str) -> str:
     global _xai_disabled, _xai_client
@@ -193,30 +254,37 @@ def fast_generate(prompt: str) -> str:
             else:
                 print(f"xAI/Grok failed: {xai_err}. Trying Groq...")
 
-    # 3. Try Groq as final fallback (free tier: max ~6000 output tokens for 70B, ~3000 for 8B)
+    # 3. Try Groq as final fallback across active models
     groq_client = get_groq_client()
     if groq_client:
-        # Truncate very long prompts to avoid input token limits on free tier (~8k input limit)
         groq_prompt = prompt[:8000] if len(prompt) > 8000 else prompt
-        try:
-            print("Using Groq (70B) for generation...")
-            response = groq_client.chat.completions.create(
-                model="llama-3.3-70b-versatile",
-                messages=[{"role": "user", "content": groq_prompt}],
-                max_tokens=6000
-            )
-            return response.choices[0].message.content
-        except Exception as groq_err:
-            print(f"Groq 70B failed: {groq_err}. Trying Groq 8B...")
+        candidate_models = [
+            m for m in [
+                os.getenv("GROQ_MODEL"),
+                "openai/gpt-oss-120b",
+                "openai/gpt-oss-20b",
+                "qwen/qwen3.8-27b",
+                "llama-3.3-70b-versatile",
+                "llama-3.1-8b-instant",
+            ]
+            if m and m not in _groq_disabled_models
+        ]
+        for model_name in candidate_models:
             try:
+                print(f"Using Groq ({model_name}) for generation...")
+                max_toks = 4000 if "8b" in model_name or "20b" in model_name else 16000
                 response = groq_client.chat.completions.create(
-                    model="llama-3.1-8b-instant",
+                    model=model_name,
                     messages=[{"role": "user", "content": groq_prompt}],
-                    max_tokens=3000
+                    max_tokens=max_toks,
                 )
-                return response.choices[0].message.content
-            except Exception as groq_err2:
-                print(f"Groq 8B also failed: {groq_err2}.")
+                content = response.choices[0].message.content
+                if content:
+                    return content
+            except Exception as groq_err:
+                print(f"Groq {model_name} failed: {groq_err}")
+                if "model_not_found" in str(groq_err).lower() or "404" in str(groq_err):
+                    _groq_disabled_models.add(model_name)
 
 
     raise HTTPException(
@@ -252,14 +320,14 @@ def offline_chat_reply(message: str) -> str:
     msg = message.lower().strip()
 
     # Prefix for offline mode explanation
-    prefix = "> âš ï¸ **AI Backend Unavailable:** The AI service could not be reached right now (API may be busy or the key may have expired). Here is a premium offline study guide for your query:\n\n"
+    prefix = "> ⚠️ **AI Backend Unavailable:** The AI service could not be reached right now (API may be busy or the key may have expired). Here is a premium offline study guide for your query:\n\n"
 
     # Suffix with instructions
     suffix = "\n\n---\n*To enable dynamic AI responses, please restart the FastAPI backend (`python api.py` in the `backend/` folder) and ensure your `XAI_API_KEY` in `backend/.env` is valid. You can also add a free `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/).*"
 
     # 1. CNN vs RNN / Difference
     if any(w in msg for w in ["difference", "vs", "versus", "compare"]) and any(w in msg for w in ["cnn", "convolution"]) and any(w in msg for w in ["rnn", "recurrent"]):
-        content = """### ðŸ”„ **CNN vs. RNN: Architecture Comparison**
+        content = """### 🔄 **CNN vs. RNN: Architecture Comparison**
 
 | Feature | Convolutional Neural Network (CNN) | Recurrent Neural Network (RNN) |
 | :--- | :--- | :--- |
@@ -276,7 +344,7 @@ def offline_chat_reply(message: str) -> str:
 
     # 2. CNN
     if any(w in msg for w in ["cnn", "convolution", "image", "vision"]):
-        content = """### ðŸ§  **Convolutional Neural Networks (CNNs)**
+        content = """### 🧠 **Convolutional Neural Networks (CNNs)**
 
 A **Convolutional Neural Network (CNN)** is a deep learning architecture optimized for processing grid-structured data like images.
 
@@ -309,7 +377,7 @@ class PyTorchCNN(nn.Module):
 
     # 3. RNN
     if any(w in msg for w in ["rnn", "recurrent", "lstm", "gru", "sequence", "time"]):
-        content = """### ðŸ”„ **Recurrent Neural Networks (RNNs)**
+        content = """### 🔄 **Recurrent Neural Networks (RNNs)**
 
 **RNNs** are designed to model sequential data by maintaining a "hidden state" (memory) that carries information from previous steps in the sequence.
 
@@ -332,7 +400,7 @@ lstm_layer = nn.LSTM(input_size=10, hidden_size=20, num_layers=2, batch_first=Tr
 
     # 4. Attention / Transformer
     if any(w in msg for w in ["attention", "transformer", "self-attention", "bert", "gpt", "llm"]):
-        content = """### âš¡ **Attention Mechanism & Transformers**
+        content = """### ⚡ **Attention Mechanism & Transformers**
 
 The **Transformer** (introduced in the seminal paper *"Attention Is All You Need"*) relies on **Self-Attention** to process sequences in parallel, bypassing recurrent networks.
 
@@ -374,7 +442,7 @@ class SingleHeadAttention(nn.Module):
 
     # 5. Vanishing Gradient
     if any(w in msg for w in ["vanishing", "exploding", "gradient", "problem"]):
-        content = """### ðŸ“‰ **The Vanishing/Exploding Gradient Problem**
+        content = """### 📉 **The Vanishing/Exploding Gradient Problem**
 
 This issue occurs during the backpropagation phase in deep or recurrent networks when gradients shrink (or grow) exponentially as they travel backward.
 
@@ -391,7 +459,7 @@ This issue occurs during the backpropagation phase in deep or recurrent networks
 
     # 6. Dropout
     if any(w in msg for w in ["dropout", "overfit", "regularization"]):
-        content = """### ðŸ›¡ï¸ **Dropout: Regularization Technique**
+        content = """### 🛡️ **Dropout: Regularization Technique**
 
 **Dropout** is an elegant regularization technique designed to prevent deep neural networks from overfitting.
 
@@ -418,7 +486,7 @@ model = nn.Sequential(
 
     # 7. Batch Normalization
     if any(w in msg for w in ["batch normalization", "batchnorm", "normalize"]):
-        content = """### ðŸ“Š **Batch Normalization (BatchNorm)**
+        content = """### 📊 **Batch Normalization (BatchNorm)**
 
 **Batch Normalization** is a technique that normalizes the inputs of each layer across the mini-batch during training.
 
@@ -436,7 +504,7 @@ $$y = \\gamma \\hat{x} + \\beta$$
 
     # 8. Backpropagation
     if any(w in msg for w in ["backpropagation", "backprop", "chain rule", "gradient descent"]):
-        content = """### ðŸ§® **Backpropagation Algorithm**
+        content = """### 🧮 **Backpropagation Algorithm**
 
 **Backpropagation** is the foundational algorithm used to calculate gradients of a loss function with respect to the network's parameters.
 
@@ -451,7 +519,7 @@ $$y = \\gamma \\hat{x} + \\beta$$
         return prefix + content + suffix
 
     # Default fallback response (general study guide helper)
-    content = f"""### ðŸ“– **Deep Learning Offline Study Guide**
+    content = f"""### 📖 **Deep Learning Offline Study Guide**
 
 Your question: *"{message}"*
 
@@ -1857,219 +1925,109 @@ def teach_topic(request: TeachRequest):
     diff  = request.difficulty
 
     try:
-        if diff == "beginner":
-            plan_structure = "(A highly intuitive, step-by-step learning roadmap for a beginner. 5-7 specific steps focusing on plain-English concepts and basic intuition.)"
-            content_structure = f"""
-        Generate a highly intuitive, incredibly clear, and beginner-friendly explanation.
-        The explanation MUST be exceptionally good, breaking down complex ideas into simple, digestible concepts.
-        WARNING: DO NOT use overly complex jargon without explaining it.
-        You MUST use exactly 5 main sections. Each main section MUST have exactly 2 sub-sections.
-        For EVERY SINGLE sub-section, you MUST write at least 3-4 long paragraphs (minimum 300 words per sub-section). INCREASE the length of the explanation significantly to provide maximum value! Do not be concise.
-        Frame the entire response strictly for someone with zero prior deep learning knowledge.
-
-        CRITICAL: DO NOT use generic headings. You MUST create highly specific, dynamic, and engaging headings tailored exactly to the topic '{topic}'.
-
-        Example Structure Pattern (Create your own headings based on '{topic}'!):
-        # 1. [Engaging Introduction to {topic}]
-        ## 1.1 [What exactly is it?]
-        ## 1.2 [The best real-world analogy]
-
-        # 2. [Why {topic} was Invented]
-        ## 2.1 [The problem it solves]
-        ## 2.2 [Before and After this invention]
-
-        # 3. [The Core Mechanics of {topic}]
-        ## 3.1 [The main moving parts]
-        ## 3.2 [How they connect together]
-
-        # 4. [A Step-by-Step Walkthrough]
-        ## 4.1 [Following the data flow]
-        ## 4.2 [Seeing it in action]
-
-        # 5. [Summary & Next Steps for {topic}]
-        ## 5.1 [Simple trade-offs to remember]
-        ## 5.2 [What you should learn next]
-        """
-        elif diff == "intermediate":
-            plan_structure = "(An intermediate learning roadmap. Focus on architecture, training loop, tradeoffs, and practical debugging. 7-9 specific steps.)"
-            content_structure = f"""
-        Generate an EXTREMELY DEEP, architecture-focused explanation for practitioners.
-        This level MUST contain the deepest information and explanation of the core mechanics of the topic.
-        WARNING: YOU MUST DIVE DEEP into the technical details, providing exhaustive real-world coding and debugging context.
-        You MUST use exactly 8 main sections. Each main section MUST have exactly 3 sub-sections.
-        For EVERY SINGLE sub-section, you MUST write at least 5-6 long paragraphs (minimum 600 words per sub-section). INCREASE the overall word count and technical depth significantly! Be highly verbose and expansive.
-        Focus heavily on how things work under the hood, tradeoffs, and architectural decisions.
-
-        CRITICAL: DO NOT use generic headings. You MUST create highly specific, dynamic, and technically accurate headings tailored exactly to the topic '{topic}'.
-
-        Example Structure Pattern (Create your own topic-specific headings!):
-        # 1. [Technical Setup of {topic}]
-        ## 1.1 [Formal problem definition]
-        ## 1.2 [Architectural goals]
-        ## 1.3 [Mathematical intuition]
-
-        # 2. [Architecture Breakdown for {topic}]
-        ## 2.1 [Deep dive into early layers]
-        ## 2.2 [Deep dive into core mechanics]
-        ## 2.3 [Information flow and connectivity]
-
-        # 3. [Forward Pass Dynamics]
-        ## 3.1 [Data input and tensor shapes]
-        ## 3.2 [Intermediate transformations]
-        ## 3.3 [Final output representations]
-
-        # 4. [{topic}-Specific Loss Functions]
-        ## 4.1 [Standard objective choices]
-        ## 4.2 [Why this formulation works]
-        ## 4.3 [Custom loss variations]
-
-        # 5. [Training & Optimization Strategy]
-        ## 5.1 [Optimizer selection]
-        ## 5.2 [Batching and epoch walkthrough]
-        ## 5.3 [Convergence behavior]
-
-        # 6. [Crucial Hyperparameters for {topic}]
-        ## 6.1 [Learning rate and schedulers]
-        ## 6.2 [Key architectural knobs]
-        ## 6.3 [Regularization strategies]
-
-        # 7. [Implementation & Debugging Gotchas]
-        ## 7.1 [Common shape and type bugs]
-        ## 7.2 [Memory footprint management]
-        ## 7.3 [Isolating model failures]
-
-        # 8. [Practitioner's Guide to {topic}]
-        ## 8.1 [Deployment strategies]
-        ## 8.2 [Inference speedups]
-        ## 8.3 [Summary checklist for production]
-        """
-        else: # advanced
-            plan_structure = "(A masterclass, PhD-level learning roadmap. Focus on mathematical formulation, computational complexity, gradient flow, and SOTA research. 10-12 specific steps.)"
-            content_structure = f"""
-        Generate an EXHAUSTIVE, BOOK-CHAPTER LENGTH, PhD-level masterclass explanation.
-        WARNING: This Advanced level MUST contain significantly MORE content, depth, and rigorous detail than the Intermediate level.
-        You MUST use exactly 12 main sections. Each main section MUST have exactly 4 sub-sections.
-        For EVERY SINGLE sub-section, you MUST write at least 8 to 10 giant paragraphs (minimum 1000 words per sub-section). INCREASE the length and depth to the absolute maximum! Write a massive wall of text for every section.
-        You MUST elaborate on every mathematical proof, every hardware optimization, and every tensor shape in excruciating detail. Leave absolutely no stone unturned.
-
-        CRITICAL: DO NOT use generic headings. You MUST create highly specific, dynamic, and advanced research-level headings tailored exactly to the topic '{topic}'.
-
-        Example Structure Pattern (Create your own deeply technical headings!):
-        # 1. [Formal Mathematical Formulation of {topic}]
-        ## 1.1 [Objective Function Derivation (LaTeX)]
-        ## 1.2 [Probabilistic interpretation]
-        ## 1.3 [Assumptions and priors]
-        ## 1.4 [Theoretical bounds]
-
-        # 2. [Rigorous Architecture Analysis of {topic}]
-        ## 2.1 [Exact tensor shapes (N, C, H, W)]
-        ## 2.2 [Parameter count derivation]
-        ## 2.3 [Activation functions analysis]
-        ## 2.4 [Receptive fields / Attention span]
-
-        # 3. [Advanced Forward Pass Mechanics]
-        ## 3.1 [Feature extraction depth]
-        ## 3.2 [Information bottleneck]
-        ## 3.3 [Latent space topology]
-        ## 3.4 [Jacobian of the forward pass]
-
-        # 4. [Backward Pass & Gradient Dynamics in {topic}]
-        ## 4.1 [Gradient derivation (LaTeX)]
-        ## 4.2 [Chain rule expansion]
-        ## 4.3 [Exploding/Vanishing analysis]
-        ## 4.4 [Gradient clipping thresholds]
-
-        # 5. [Loss Landscape & Optimization]
-        ## 5.1 [Hessian matrix insights]
-        ## 5.2 [Convergence proofs]
-        ## 5.3 [Training stability analysis]
-        ## 5.4 [Saddle points and local minima]
-
-        # 6. [Computational Complexity of {topic}]
-        ## 6.1 [Time complexity (Big-O)]
-        ## 6.2 [Space complexity (VRAM)]
-        ## 6.3 [Scaling laws (Compute vs Data)]
-        ## 6.4 [Parallelization strategies]
-
-        # 7. [SOTA {topic} Variants and Evolutions]
-        ## 7.1 [Key foundational papers]
-        ## 7.2 [Modern breakthroughs (2024+)]
-        ## 7.3 [Architectural tweaks]
-        ## 7.4 [Empirical performance comparisons]
-
-        # 8. [Edge Cases & Failure Modes]
-        ## 8.1 [Catastrophic forgetting]
-        ## 8.2 [Out-of-distribution handling]
-        ## 8.3 [Adversarial vulnerabilities]
-        ## 8.4 [Bias, fairness, and safety]
-
-        # 9. [Hardware Acceleration for {topic}]
-        ## 9.1 [CUDA-level optimizations]
-        ## 9.2 [TensorRT and quantization techniques]
-        ## 9.3 [Memory tricks and Flash Attention]
-        ## 9.4 [Multi-GPU scaling (DDP/FSDP)]
-
-        # 10. [Open Problems & Future Research in {topic}]
-        ## 10.1 [Unsolved theoretical challenges]
-        ## 10.2 [Next-generation architectural shifts]
-        ## 10.3 [Current theoretical gaps]
-        ## 10.4 [The 5-year outlook for the field]
-
-        # 11. [Hardcore Interview Assessment on {topic}]
-        ## 11.1 [FAANG-level Coding question]
-        ## 11.2 [Deep Research conceptual question]
-        ## 11.3 [Production System Design question]
-        ## 11.4 [Debugging an active distributed training run]
-
-        # 12. [Final Conclusions on {topic}]
-        ## 12.1 [Comprehensive technical summary]
-        ## 12.2 [Key takeaways for researchers]
-        ## 12.3 [Recommended seminal papers]
-        ## 12.4 [Final thoughts and directions]
-        """
-
-        prompt = f"""You are a verbose, highly detailed AI professor at a Deep Learning University. Generate a MASTERCLASS level educational experience for '{topic}' at a {diff} level.
-
-        CRITICAL INSTRUCTIONS:
-        - EVERYTHING must be unique to '{topic}'. Never use generic templates.
-        - CONTENT DEPTH: Provide extremely detailed, long-form content. You MUST write massive walls of text.
-        - NEVER be concise. NEVER use short bullet points without massive paragraph explanations.
-        - VISUALIZATION: You must classify '{topic}' into an architecture type (cnn, transformer, gan, diffusion, rl, rnn, autoencoder, fnn) and provide specific nodes/edges.
-        - TONE: Professional, academic yet accessible, and deeply technical where appropriate.
-
-        You MUST structure your response exactly using these delimiters:
-        ===PLAN===
-        {plan_structure}
-
-        ===CONTENT===
-        {content_structure}
-
-
-        ===CODE===
-        (A unique, production-ready PyTorch implementation of '{topic}'. Include comments and a brief explanation of the code structure.)
-
-        ===GRAPH===
-        (Provide a JSON object for the visualization architecture. FORMAT:
-        {{
-          "architectureType": "cnn|transformer|gan|diffusion|rl|rnn|autoencoder|fnn",
-          "description": "Topic-specific description of the visual flow.",
-          "nodes": [
-            {{ "id": "n1", "label": "Specific Component 1", "x": 10, "y": 50, "color": "#3b82f6" }},
-            ... 5-8 specific architectural nodes ...
-          ],
-          "edges": [
-            {{ "source": "n1", "target": "n2", "label": "Specific Action" }},
-            ...
-          ]
-        }}
-        )
-
-        ===QUIZ===
-        (5 highly specific MCQs testing deep conceptual understanding. Format: JSON array of objects with 'q', 'options' (4), 'answer' (0-3), 'explanation'.)
-        """
-        response_text = fast_generate(prompt)
-
+        from concurrent.futures import ThreadPoolExecutor
         import re as _re
+
+        if diff == "beginner":
+            part1_guide = (
+                "Write Chapters 1 to 3 of an approachable introductory Deep Learning textbook on '{topic}' (~1,000-1,300 words total):\n"
+                "# 1. Introduction & Why It Matters (## 1.1 What {topic} Is; ## 1.2 Why Earlier Approaches Struggled)\n"
+                "# 2. Core Intuition & Real-World Analogy (## 2.1 The Mental Model; ## 2.2 Everyday Analogy)\n"
+                "# 3. How It Works Step by Step (## 3.1 Main Building Blocks; ## 3.2 How Data Flows Input to Output)"
+            )
+            part2_guide = (
+                "Write Chapters 4 to 5 (continuing directly from Chapter 3, DO NOT repeat Chapters 1-3) of an introductory textbook on '{topic}' (~900-1,200 words total):\n"
+                "# 4. Worked Textbook Example (## 4.1 Step-by-Step Numerical/Concrete Walkthrough; ## 4.2 Interpreting the Output)\n"
+                "# 5. Common Mistakes, Comparison & Chapter Summary (## 5.1 Beginner Pitfalls & Comparison Table; ## 5.2 Key Takeaways)"
+            )
+            plan_guide = "Create a clear 5-step beginner study roadmap with numbered steps, learning objectives, and a small hands-on exercise for each step."
+        elif diff == "intermediate":
+            part1_guide = (
+                "Write Chapters 1 to 3 of a rigorous university Deep Learning textbook on '{topic}' for practitioners (~1,200-1,500 words total):\n"
+                "# 1. Problem Formulation & Motivation (## 1.1 Formal Task Setup; ## 1.2 Why This Architecture Exists)\n"
+                "# 2. Architecture & Core Components (## 2.1 Layer & Module Breakdown; ## 2.2 Internal Mechanics & Interactions)\n"
+                "# 3. Forward Pass & Tensor Shape Walkthrough (## 3.1 Explicit Tensor Shapes e.g. (B, T, D); ## 3.2 Concrete Step-by-Step Trace)"
+            )
+            part2_guide = (
+                "Write Chapters 4 to 6 (continuing directly from Chapter 3, DO NOT repeat Chapters 1-3) of a university Deep Learning textbook on '{topic}' (~1,200-1,500 words total):\n"
+                "# 4. Objective Function, Training & Optimization (## 4.1 Loss Equation Explained Term-by-Term; ## 4.2 Optimizer, LR Schedule & Regularization)\n"
+                "# 5. Practical Comparison & Design Tradeoffs (## 5.1 Markdown Comparison Table vs Alternatives; ## 5.2 When to Use & Engineering Tradeoffs)\n"
+                "# 6. Debugging, Hyperparameters & Chapter Summary (## 6.1 Common Failure Modes & Fixes Table; ## 6.2 Hyperparameter Checklist & Summary)"
+            )
+            plan_guide = "Create a structured 7-step intermediate study roadmap covering theory, tensor trace, training loop, debugging, and a mini-project."
+        else:
+            part1_guide = (
+                "Write Chapters 1 to 3 of a graduate-level Deep Learning textbook / research monograph on '{topic}' (~1,300-1,600 words total):\n"
+                "# 1. Formal Mathematical Formulation (## 1.1 Exact Objective Functions & Probabilistic View; ## 1.2 Assumptions & Notation)\n"
+                "# 2. Deep Architectural & Tensor Analysis (## 2.1 Exact Tensor Dimensions & Parameter Counts; ## 2.2 Layer/Attention/Normalization Mechanics)\n"
+                "# 3. Forward & Backward Pass Gradient Dynamics (## 3.1 Gradient Propagation Equations; ## 3.2 Vanishing/Exploding Analysis & Stabilization)"
+            )
+            part2_guide = (
+                "Write Chapters 4 to 6 (continuing directly from Chapter 3, DO NOT repeat Chapters 1-3) of a graduate-level Deep Learning textbook on '{topic}' (~1,300-1,600 words total):\n"
+                "# 4. Computational & Memory Complexity (## 4.1 Big-O Time/FLOPs & Activation/VRAM Memory; ## 4.2 Scaling Laws & Bottlenecks)\n"
+                "# 5. Modern Variants & Comparative Analysis (## 5.1 Markdown Comparison Table of Foundational vs Modern Variants; ## 5.2 Architectural Tradeoffs)\n"
+                "# 6. Failure Modes, Scaling & Chapter Summary (## 6.1 Instabilities, Mixed Precision & Multi-GPU Notes; ## 6.2 Key Equations Recap & Summary)"
+            )
+            plan_guide = "Create a rigorous 9-step advanced mastery roadmap covering mathematical derivations, complexity analysis, ablations, and scaling."
+
+        common_rules = f"""STRICT TEXTBOOK RULES FOR '{topic}' ({diff} level):
+1. WRITE LIKE A REAL BOOK CHAPTER: Clear, flowing, well-structured paragraphs with concrete worked examples, `> **Key Idea:**` callout boxes, and Markdown tables where requested.
+2. COMPLETE EVERY SUBSECTION IN FULL PROSE: Never write meta-intros ("Below you will find..."), never write outlines ("Paragraph 1: ..."), and finish your final section cleanly with a concluding sentence.
+3. CLEAN MARKDOWN HEADINGS: Use `# 1. Title` and `## 1.1 Subtitle` (never `### #`).
+4. READABLE MATH WITHOUT RAW LATEX SYNTAX: Write equations cleanly using Unicode math symbols (`θ`, `∑`, `∏`, `∇`, `∂`, `√`, `×`, `·`, `→`, `≤`, `≥`, `≈`, `∈`, `ℝ`, `ᵀ`) inside inline backticks or fenced `text` blocks. Do NOT output raw LaTeX delimiters (`\\(`, `\\)`, `\\[`, `\\]`) or macros (`\\mathcal`, `\\mathbf`, `\\bigl`).
+5. STAY 100% SPECIFIC TO '{topic}'. Output ONLY the Markdown chapters."""
+
+        part1_prompt = f"""You are an acclaimed Deep Learning textbook author.\n{part1_guide.format(topic=topic)}\n\n{common_rules}"""
+        part2_prompt = f"""You are an acclaimed Deep Learning textbook author.\n{part2_guide.format(topic=topic)}\n\n{common_rules}"""
+
+        kit_prompt = f"""You are an expert Deep Learning instructor creating the study companion kit for '{topic}' at the {diff} level.
+
+Return ONLY these 4 sections using these exact delimiters:
+
+===PLAN===
+{plan_guide}
+Format as clean Markdown numbered steps with bold titles, concise bullet points, and estimated study time.
+
+===CODE===
+Write a clean, well-commented, runnable PyTorch implementation specific to '{topic}' inside a ```python code block, followed by a brief 3-4 bullet explanation of the key lines and tensor shapes.
+
+===GRAPH===
+Return ONLY a valid JSON object (no comments, no markdown fences) for the architecture diagram:
+{{
+  "architectureType": "cnn|transformer|gan|diffusion|rl|rnn|autoencoder|fnn",
+  "description": "1-2 sentence topic-specific description of data flow in {topic}.",
+  "nodes": [
+    {{ "id": "n1", "label": "Component 1", "x": 10, "y": 50, "color": "#3b82f6" }}
+  ],
+  "edges": [
+    {{ "source": "n1", "target": "n2", "label": "Action" }}
+  ]
+}}
+Include 5-7 nodes with x,y in 10..90.
+
+===QUIZ===
+Return ONLY a valid JSON array of 5 topic-specific MCQs (no markdown fences):
+[
+  {{
+    "q": "Question specific to {topic}",
+    "options": ["Option A", "Option B", "Option C", "Option D"],
+    "answer": 0,
+    "explanation": "Clear explanation of why the answer is right."
+  }}
+]"""
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            part1_future = pool.submit(fast_generate, part1_prompt)
+            part2_future = pool.submit(fast_generate, part2_prompt)
+            kit_future = pool.submit(fast_generate, kit_prompt)
+            raw_content = part1_future.result().strip() + "\n\n---\n\n" + part2_future.result().strip()
+            response_text = kit_future.result()
+
+        cleaned_content = raw_content.strip()
+        cleaned_content = _re.sub(r'^(#{1,4})\s*#\s*', r'\1 ', cleaned_content, flags=_re.MULTILINE)
+        cleaned_content = cleaned_content.replace(r'\(', '`').replace(r'\)', '`')
+        cleaned_content = cleaned_content.replace(r'\[', '\n```text\n').replace(r'\]', '\n```\n')
+
         import json
 
         # â”€â”€ Robust delimiter parsing â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -2082,7 +2040,7 @@ def teach_topic(request: TeachRequest):
             _re.IGNORECASE
         )
 
-        sections: Dict[str, str] = {"plan": "", "content": "", "code": "", "graph": "", "quiz": ""}
+        sections: Dict[str, str] = {"plan": "", "content": cleaned_content, "code": "", "graph": "", "quiz": ""}
         current_section: Optional[str] = None
 
         for line in response_text.split('\n'):
@@ -2095,11 +2053,8 @@ def teach_topic(request: TeachRequest):
         graph_data: Dict[str, Any] = {}
         try:
             raw_graph = sections["graph"].strip()
-            # Strip any markdown code fences the model may have added
-            raw_graph = _re.sub(r'^```[a-zA-Z]*\n?', '', raw_graph)
-            raw_graph = _re.sub(r'\n?```$', '', raw_graph).strip()
             if raw_graph:
-                graph_data = json.loads(raw_graph)
+                graph_data = _extract_json(raw_graph, dict)
         except Exception as graph_err:
             print(f"Failed to parse AI graph ({graph_err}), using fallback analyzer...")
             try:
@@ -2112,7 +2067,7 @@ def teach_topic(request: TeachRequest):
 
         results = {
             "plan": sections["plan"].strip(),
-            "content": sections["content"].strip(),
+            "content": cleaned_content,
             "code": sections["code"].strip(),
             "visualization": f"# Visual Guide for {topic}\n\nThe animated diagram above illustrates the data-flow architecture for **{topic}** at the **{diff}** level. Follow each node left-to-right to trace how raw input is transformed into the final output.",
             "visualization_graph": graph_data,
@@ -2133,16 +2088,11 @@ def teach_topic(request: TeachRequest):
         return TeachResponse(topic=topic, difficulty=diff, results=results)
 
     except HTTPException as he:
-        err = str(he.detail).lower()
-        if any(w in err for w in ["429", "quota", "exhausted", "api key", "api_key", "limit", "unavailable"]):
-            return TeachResponse(topic=topic, difficulty=diff, results=get_mock_curriculum(topic, diff))
-        raise he
+        print(f"Teach generation HTTP fallback ({he.detail}), using offline curriculum...")
+        return TeachResponse(topic=topic, difficulty=diff, results=get_mock_curriculum(topic, diff))
     except Exception as e:
-        import traceback; traceback.print_exc()
-        err = str(e).lower()
-        if any(w in err for w in ["429", "quota", "exhausted", "api key", "api_key", "limit", "unavailable"]):
-            return TeachResponse(topic=topic, difficulty=diff, results=get_mock_curriculum(topic, diff))
-        raise HTTPException(status_code=500, detail=err)
+        print(f"Teach generation error ({e}), using offline curriculum...")
+        return TeachResponse(topic=topic, difficulty=diff, results=get_mock_curriculum(topic, diff))
 
 
 # â”€â”€ Fast Notes generation â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -2186,16 +2136,10 @@ For true_false, use options: ["True", "False"] and answer 0 or 1.
 For fill_blank, use options: ["answer1", "answer2", "answer3", "answer4"].
 Make every question specific to '{request.topic}'. Ensure the questions are fresh, unique, and different from basic introductory facts.
 """
-    import json
     try:
-        raw = fast_generate(prompt).strip()
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        raw = raw.strip().rstrip("```").strip()
-        questions = json.loads(raw)
-        if not isinstance(questions, list) or not questions:
+        raw = fast_generate(prompt)
+        questions = _extract_json(raw, list)
+        if not questions:
             questions = build_quiz_questions(request.topic, request.count, request.difficulty)
     except Exception:
         questions = build_quiz_questions(request.topic, request.count, request.difficulty)
@@ -2205,7 +2149,15 @@ Make every question specific to '{request.topic}'. Ensure the questions are fres
 @app.post("/api/extract_text")
 async def extract_text(file: UploadFile = File(...)):
     content = await file.read()
-    mime_type = file.content_type
+    mime_type = (file.content_type or "").lower()
+    filename = (file.filename or "").lower()
+    if not mime_type or mime_type == "application/octet-stream":
+        if filename.endswith(".pdf"):
+            mime_type = "application/pdf"
+        elif filename.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif")):
+            mime_type = f"image/{filename.rsplit('.', 1)[-1]}"
+        elif filename.endswith((".txt", ".md", ".csv", ".py", ".json")):
+            mime_type = "text/plain"
 
     try:
         # 1. AI Extraction (Gemini)
@@ -2398,7 +2350,6 @@ Return this JSON format:
     "topicName": "{topic}",
     "description": "A 1-2 sentence explanation of how information flows in {topic} based on its architecture.",
     "nodes": [
-       // Provide 4-6 specific architectural components (e.g. for CNN: Input Image, Conv Layer, Pooling, Fully Connected)
        {{ "id": "n1", "label": "Component 1", "x": 10, "y": 50, "color": "#3b82f6" }}
     ],
     "edges": [
@@ -2407,86 +2358,17 @@ Return this JSON format:
   }}
 }}
 Rules:
+- Provide 4-6 specific architectural components in "nodes".
 - x and y are coordinates from 10 to 90 (left to right, top to bottom).
-- Ensure the output is ONLY valid JSON. Do not use markdown backticks around the JSON.
+- Ensure the output is ONLY valid JSON with no comments and no markdown backticks.
 - NEVER output a generic "Input -> Process -> Output" diagram. Always use specific architectural layer names based on the topic.
 """
     try:
-        import json
         raw = fast_generate(prompt)
-        raw = raw.strip()
-        if raw.startswith("```json"): raw = raw[7:]
-        elif raw.startswith("```"): raw = raw[3:]
-        if raw.endswith("```"): raw = raw[:-3]
-
-        parsed = json.loads(raw.strip())
+        parsed = _extract_json(raw, dict)
         return AnalyzeTopicResponse(**parsed)
     except Exception as e:
-        import traceback; traceback.print_exc()
-        # Intelligent fallback based on simple keyword matching if API fails
-        topic_lower = topic.lower()
-        arch = "fnn"
-        nodes = []
-        edges = []
-        if any(w in topic_lower for w in ["cnn", "net", "vision", "image", "yolo"]):
-            arch = "cnn"
-            nodes = [
-                {"id": "n1", "label": "Input Image", "x": 10, "y": 50, "color": "#3b82f6"},
-                {"id": "n2", "label": "Conv Filters", "x": 40, "y": 50, "color": "#8b5cf6"},
-                {"id": "n3", "label": "Feature Maps", "x": 70, "y": 50, "color": "#ec4899"},
-                {"id": "n4", "label": "Prediction", "x": 90, "y": 50, "color": "#10b981"}
-            ]
-            edges = [{"source": "n1", "target": "n2", "label": "Convolve"}, {"source": "n2", "target": "n3", "label": "Extract"}, {"source": "n3", "target": "n4", "label": "Classify"}]
-        elif any(w in topic_lower for w in ["transformer", "gpt", "bert", "attention", "llm", "language"]):
-            arch = "transformer"
-            nodes = [
-                {"id": "n1", "label": "Tokens", "x": 10, "y": 50, "color": "#3b82f6"},
-                {"id": "n2", "label": "Embeddings", "x": 30, "y": 50, "color": "#8b5cf6"},
-                {"id": "n3", "label": "Self-Attention", "x": 60, "y": 50, "color": "#f59e0b"},
-                {"id": "n4", "label": "Output Prob", "x": 90, "y": 50, "color": "#10b981"}
-            ]
-            edges = [{"source": "n1", "target": "n2", "label": "Embed"}, {"source": "n2", "target": "n3", "label": "Attend"}, {"source": "n3", "target": "n4", "label": "Predict"}]
-        elif any(w in topic_lower for w in ["gan", "adversarial", "generator"]):
-            arch = "gan"
-            nodes = [
-                {"id": "n1", "label": "Noise (Z)", "x": 10, "y": 30, "color": "#8b5cf6"},
-                {"id": "n2", "label": "Generator", "x": 40, "y": 30, "color": "#ec4899"},
-                {"id": "n3", "label": "Discriminator", "x": 70, "y": 50, "color": "#f59e0b"},
-                {"id": "n4", "label": "Real Data", "x": 40, "y": 70, "color": "#3b82f6"}
-            ]
-            edges = [{"source": "n1", "target": "n2", "label": "Generate"}, {"source": "n2", "target": "n3", "label": "Fake"}, {"source": "n4", "target": "n3", "label": "Real"}]
-        elif any(w in topic_lower for w in ["diffusion", "noise", "ddpm"]):
-            arch = "diffusion"
-            nodes = [
-                {"id": "n1", "label": "Pure Noise", "x": 10, "y": 50, "color": "#94a3b8"},
-                {"id": "n2", "label": "U-Net Denoise", "x": 50, "y": 50, "color": "#8b5cf6"},
-                {"id": "n3", "label": "Clean Image", "x": 90, "y": 50, "color": "#3b82f6"}
-            ]
-            edges = [{"source": "n1", "target": "n2", "label": "Step-by-step"}, {"source": "n2", "target": "n3", "label": "Remove Noise"}]
-        elif any(w in topic_lower for w in ["rl", "reinforcement", "q-learning", "ppo", "dqn", "agent"]):
-            arch = "rl"
-            nodes = [
-                {"id": "n1", "label": "Agent", "x": 30, "y": 30, "color": "#ec4899"},
-                {"id": "n2", "label": "Environment", "x": 70, "y": 70, "color": "#3b82f6"}
-            ]
-            edges = [{"source": "n1", "target": "n2", "label": "Action"}, {"source": "n2", "target": "n1", "label": "State/Reward"}]
-        elif any(w in topic_lower for w in ["rnn", "lstm", "gru", "sequence", "time"]):
-            arch = "rnn"
-            nodes = [
-                {"id": "n1", "label": "Input Seq", "x": 10, "y": 70, "color": "#3b82f6"},
-                {"id": "n2", "label": "Memory Cell", "x": 50, "y": 50, "color": "#f59e0b"},
-                {"id": "n3", "label": "Output", "x": 90, "y": 30, "color": "#10b981"}
-            ]
-            edges = [{"source": "n1", "target": "n2", "label": "t"}, {"source": "n2", "target": "n2", "label": "t-1"}, {"source": "n2", "target": "n3", "label": "Predict"}]
-        else:
-            arch = "fnn"
-            nodes = [
-                {"id": "n1", "label": "Input Features", "x": 10, "y": 50, "color": "#3b82f6"},
-                {"id": "n2", "label": "Hidden Layers", "x": 50, "y": 50, "color": "#8b5cf6"},
-                {"id": "n3", "label": "Predictions", "x": 90, "y": 50, "color": "#ec4899"}
-            ]
-            edges = [{"source": "n1", "target": "n2", "label": "Weights"}, {"source": "n2", "target": "n3", "label": "Activation"}]
-
+        print(f"analyze_topic fallback ({e}) for '{topic}'")
         return AnalyzeTopicResponse(type="custom_graph", data=build_visualization_graph(topic))
 
 

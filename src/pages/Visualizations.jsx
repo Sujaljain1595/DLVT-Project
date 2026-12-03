@@ -70,13 +70,18 @@ function AICustomViz({ topic, onRedirect }) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ topic })
     })
-    .then(res => res.json())
+    .then(async res => {
+      if (!res.ok) throw new Error(`Server error (${res.status})`)
+      return res.json()
+    })
     .then(data => {
       if (isMounted) {
         if (data.type === "existing" && data.id) {
           if (onRedirect) onRedirect(data.id)
-        } else {
+        } else if (data.data) {
           setGraphData(data.data)
+        } else {
+          setError("No visualization graph returned.")
         }
         setLoading(false)
       }
@@ -177,7 +182,7 @@ export default function Visualizations() {
           }}
         />
         {query && (
-          <button onClick={() => { setQuery(""); setActive(results[0]?.id || "neural-network") }} style={{
+          <button onClick={() => { setQuery(""); setActive("neural-network") }} style={{
             position: "absolute", right: 14, top: "50%", transform: "translateY(-50%)",
             background: "none", border: "none", color: "var(--t2)", cursor: "pointer", fontSize: 16,
           }}>×</button>

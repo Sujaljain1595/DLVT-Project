@@ -2,6 +2,7 @@ import { useState } from 'react'
 import CodeMirror from '@uiw/react-codemirror'
 import { python } from '@codemirror/lang-python'
 import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
 import { Code2, Play, Brain, Loader2, Copy, CheckCircle } from 'lucide-react'
 import { CODE_TEMPLATES } from '../utils/constants'
 import { api } from '../services/api'
@@ -235,8 +236,8 @@ export default function CodePlayground() {
                     <span>Analyzing code & explaining modules...</span>
                   </div>
                 ) : (
-                  <div className="prose prose-invert" style={{ fontSize: '0.88rem', color: 'var(--t2)', lineHeight: 1.6 }}>
-                    <ReactMarkdown>{explanation}</ReactMarkdown>
+                  <div className="md" style={{ fontSize: '0.9rem', color: 'var(--t2)', lineHeight: 1.7 }}>
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{explanation}</ReactMarkdown>
                   </div>
                 )}
               </div>
